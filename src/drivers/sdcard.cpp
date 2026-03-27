@@ -1,64 +1,51 @@
 #include <Arduino.h>
-#include <SPI.h>
 #include <SD.h>
 #include "sdcard.h"
-#include <vector>
 
-#define SD_CS 5
 std::vector<String> songs;
 int currentSong = 0;
 
 bool sdcard_init()
 {
-    if (!SD.begin(SD_CS))
-    {
-        Serial.println("SD Card Mount Failed");
-        return false;
-    }
-
-    Serial.println("SD Card Ready");
-    return true;
+    // SD already init'd in main.cpp via SPI.begin()
+    // ฟังก์ชันนี้ไว้ใช้ถ้าต้องการ re-mount
+    return SD.begin(5);
 }
 
 void sdcard_load_songs()
 {
     File root = SD.open("/Music");
-
-    if (!root || !root.isDirectory())
-    {
-        Serial.println("❌ Open /Music fail");
+    if (!root || !root.isDirectory()) {
+        Serial.println("[SD] Cannot open /Music folder");
         return;
     }
 
-    Serial.println("\n🎵 ===== SONG LIST =====");
-
-    songs.clear(); // 🔥 กันซ้ำ
+    songs.clear();
+    int index = 0;
+    Serial.println("\n[SD] ===== SONG LIST =====");
 
     File file = root.openNextFile();
-    int index = 0;
-
-    while (file)
-    {
-        if (!file.isDirectory())
-        {
+    while (file) {
+        if (!file.isDirectory()) {
             String name = file.name();
-
-            if (name.endsWith(".mp3"))
-            {
-                String path = "/Music/" + name;
-                songs.push_back(path);
-
-                Serial.print(index);
-                Serial.print(" -> ");
-                Serial.println(name);
-
-                index++;
+            if (name.endsWith(".mp3")) {
+                songs.push_back("/Music/" + name);
+                Serial.printf("  %d -> %s\n", index++, name.c_str());
             }
         }
         file = root.openNextFile();
     }
+    root.close();
+    Serial.printf("[SD] Total: %d songs\n\n", (int)songs.size());
+}
 
-    Serial.print("✅ Total songs: ");
-    Serial.println(songs.size());
-    Serial.println("========================\n");
+String getCurrentSong()
+{
+    if (songs.empty()) return "No Song";
+    const String& path = songs[currentSong];
+    int idx = path.lastIndexOf('/');
+    String name = (idx != -1) ? path.substring(idx + 1) : path;
+    // ตัด .mp3 ออก
+    if (name.endsWith(".mp3")) name = name.substring(0, name.length() - 4);
+    return name;
 }
