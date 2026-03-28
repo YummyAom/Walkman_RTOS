@@ -140,7 +140,6 @@ void audio_task(void *param)
         }
         else
         {
-            // paused — yield ให้ IDLE task รีเซ็ต watchdog
             vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
