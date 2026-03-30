@@ -8,5 +8,6 @@ struct DownloadStatus {
 };
 
 extern DownloadStatus dlStatus;
+static const String domain = "http://192.168.1.175";
 
 #endif

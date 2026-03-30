@@ -7,8 +7,6 @@ int currentSong = 0;
 
 bool sdcard_init()
 {
-    // SD already init'd in main.cpp via SPI.begin()
-    // ฟังก์ชันนี้ไว้ใช้ถ้าต้องการ re-mount
     return SD.begin(5);
 }
 

@@ -3,8 +3,8 @@
 
 #include <Arduino.h>
 
-void downloadFile(String url, String filename);
-void downloadWorkflowTask(void *param);
-void downloadEngineInit();
+static bool downloadMp3(const String &url, const String &filename);
+void download_client_task(void *param);
+static void sendAck(const String &filename);
 
 #endif

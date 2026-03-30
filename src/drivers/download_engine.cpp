@@ -1,13 +1,5 @@
-/**
- * download_engine.cpp
- * 
- * Web server รับ URL → คุยกับ Cloud → โหลด MP3 ลง SD
- * ใช้ sdMutex ทุกครั้งที่เขียน SD เพื่อไม่ชนกับ audio_task
- */
-
 #include <Arduino.h>
 #include <WiFi.h>
-#include <ESPAsyncWebServer.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <SD.h>
@@ -16,240 +8,276 @@
 #include "download_engine.h"
 #include "sdcard.h"
 #include "../player/global_state.h"
-#include "../player/UIState.h"  // for sdMutex
+#include "../player/UIState.h"
+
+#define LOGI(tag, fmt, ...) Serial.printf("[INFO][%s] " fmt "\n", tag, ##__VA_ARGS__)
+#define LOGW(tag, fmt, ...) Serial.printf("[WARN][%s] " fmt "\n", tag, ##__VA_ARGS__)
+#define LOGE(tag, fmt, ...) Serial.printf("[ERR ][%s] " fmt "\n", tag, ##__VA_ARGS__)
+#define LOG_HEAP() Serial.printf("[HEAP] free=%d min=%d\n", ESP.getFreeHeap(), ESP.getMinFreeHeap())
 
 // ─── Config ───────────────────────────────────────────────────────────────
-static const char *cloudServer = "http://10.47.141.148:3000/get-audio";
-static const char *apiKey      = "MY_WALKMAN_KEY_123";
+static const String BACKEND_BASE = domain + ":3001";
+static const uint32_t POLL_MS    = 5000;
 
-// ─── Web UI ───────────────────────────────────────────────────────────────
-static const char *HTML_INDEX = R"=====(
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Walkman Downloader</title>
-  <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@600&family=Inter:wght@400;800&display=swap" rel="stylesheet">
-  <style>
-    body { background:#050505; display:flex; justify-content:center; align-items:center; min-height:100vh; margin:0; font-family:'Inter',sans-serif; }
-    .device { width:360px; background:#244182; border-radius:12px; overflow:hidden; box-shadow:0 40px 80px rgba(0,0,0,.8); border:2px solid #1a1a1a; }
-    .silver { height:70px; background:linear-gradient(180deg,#f5f5f5,#d1d1d1 48%,#888 50%,#b1b1b1 52%,#e0e0e0); display:flex; justify-content:space-between; align-items:center; padding:0 20px; }
-    .plate-text { color:#222; font-size:12px; font-weight:900; letter-spacing:1px; }
-    .led { width:10px;height:10px;background:#f00;border-radius:50%;box-shadow:0 0 10px #f00;display:inline-block;margin-right:5px; }
-    .content { padding:40px 30px; text-align:center; }
-    h2 { color:#fff; font-weight:800; margin-bottom:5px; }
-    p  { color:rgba(255,255,255,.5); font-size:13px; margin-bottom:25px; }
-    input { width:100%; padding:15px; background:#152a55; border:none; border-radius:8px; color:#fff; margin-bottom:20px; box-shadow:inset 0 4px 10px rgba(0,0,0,.5); outline:none; }
-    button { width:100%; padding:18px; background:linear-gradient(180deg,#FF9800,#E65100); border:none; border-radius:30px; color:#fff; font-weight:800; cursor:pointer; }
+// ─── แชร์กับ audio_task: เพิ่ม flag ว่า audio กำลังใช้ SD อยู่ ─────────
+// ถ้าต้องการใช้ feature นี้ เพิ่ม `volatile bool sdBusyByAudio = false;`
+// ใน audiotask.cpp และ `extern volatile bool sdBusyByAudio;` ใน audiotask.h
+// แล้ว set ก่อน/หลัง connecttoFS() ใน playSong()
 
-    .progress-box { margin-top:20px; }
-    .bar-bg { width:100%; height:10px; background:#333; border-radius:5px; overflow:hidden; }
-    .bar-fill { height:10px; background:orange; width:0%; transition:width 0.3s; }
-
-    #status { margin-top:10px; color:#fff; font-size:13px; }
-  </style>
-</head>
-<body>
-  <div class="device">
-    <div class="silver">
-      <div class="plate-text">STEREO</div>
-      <div class="plate-text"><div class="led"></div>BATT/OPR</div>
-      <div class="plate-text">WM-2 PRO</div>
-    </div>
-
-    <div class="content">
-      <h2>YOUTUBE DOWNLOADER</h2>
-      <p>Paste your URL and press the button</p>
-
-      <!-- 👇 เปลี่ยนเป็น JS submit -->
-      <form onsubmit="startDownload(event)">
-        <input id="url" type="text" placeholder="https://youtube.com/..." required>
-        <button type="submit">Download Now</button>
-      </form>
-
-      <!-- 👇 progress -->
-      <div class="progress-box">
-        <div class="bar-bg">
-          <div id="bar" class="bar-fill"></div>
-        </div>
-        <div id="status">Idle</div>
-      </div>
-    </div>
-  </div>
-
-<script>
-function startDownload(e) {
-  e.preventDefault();
-  const url = document.getElementById("url").value;
-
-  fetch("/dl?url=" + encodeURIComponent(url))
-    .then(() => {
-      document.getElementById("status").innerText = "Starting download...";
-    });
-}
-
-// 👇 polling status ทุก 1 วิ
-setInterval(() => {
-  fetch('/status')
-    .then(res => res.json())
-    .then(data => {
-      if (data.downloading) {
-        document.getElementById("status").innerText =
-          "Downloading: " + data.percent + "% (" + data.file + ")";
-        document.getElementById("bar").style.width = data.percent + "%";
-      } else {
-        document.getElementById("status").innerText = "Idle";
-        document.getElementById("bar").style.width = "0%";
-      }
-    });
-}, 1000);
-</script>
-
-</body>
-</html>
-)=====";
-
-AsyncWebServer server(80);
 DownloadStatus dlStatus;
 
-// ─── Download file to SD (with mutex) ────────────────────────────────────
-void downloadFile(String url, String filename)
+void triggerNextJob()
 {
-    Serial.println("[DL] Starting download...");
-
-    WiFiClientSecure client;
-    client.setInsecure();
     HTTPClient http;
+    WiFiClient client;
+    String url = String(BACKEND_BASE) + "/esp/next";
+    LOGI("DL", "Trigger: %s", url.c_str());
     http.begin(client, url);
-
-    int httpCode = http.GET();
-    if (httpCode != HTTP_CODE_OK) {
-        Serial.printf("[DL] HTTP error: %d\n", httpCode);
-        http.end();
-        return;
-    }
-
-    int   totalSize      = http.getSize();
-    int   downloadedSize = 0;
-    int   lastPercent    = -1;
-
-    Serial.printf("[DL] File size: %d KB\n", totalSize / 1024);
-
-    // SD mutex — audio_task ต้องรอ
-    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
-        Serial.println("[DL] ERROR: cannot acquire sdMutex");
-        http.end();
-        return;
-    }
-
-    File file = SD.open(filename, FILE_WRITE);
-    if (!file) {
-        xSemaphoreGive(sdMutex);
-        Serial.println("[DL] ERROR: cannot open file for writing");
-        http.end();
-        return;
-    }
-
-    WiFiClient *stream = http.getStreamPtr();
-    uint8_t buffer[2048];
-
-    while (http.connected() && (downloadedSize < totalSize || totalSize == -1)) {
-        if (stream->available()) {
-            int n = stream->readBytes(buffer,
-                    std::min((int)stream->available(), (int)sizeof(buffer)));
-            file.write(buffer, n);
-            downloadedSize += n;
-
-            if (totalSize > 0) {
-                dlStatus.percent = (downloadedSize * 100) / totalSize;
-                if (dlStatus.percent % 10 == 0 && dlStatus.percent != lastPercent) {
-                    Serial.printf("[DL] Progress: %d%%\n", dlStatus.percent);
-                    lastPercent = dlStatus.percent;
-                }
-            }
-        }
-        vTaskDelay(1);
-    }
-
-    file.close();
-    xSemaphoreGive(sdMutex);  // คืน mutex ก่อน reload songs
-
-    dlStatus.isDownloading = false;
-    Serial.println("[DL] Done! Reloading song list...");
-
-    // Reload songs (sdcard_load_songs ต้องใช้ mutex เองด้วย)
-    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
-        sdcard_load_songs();
-        xSemaphoreGive(sdMutex);
-    }
-
+    http.setTimeout(5000);
+    int code = http.GET();
+    LOGI("DL", "Trigger code: %d", code);
+    LOG_HEAP();
     http.end();
 }
 
-// ─── Workflow task ────────────────────────────────────────────────────────
-void downloadWorkflowTask(void *param)
+// ─── คืนค่า bytes ที่โหลดได้ทั้งหมด (รวม startByte) ─────────────────────
+// โหลดครบ  → return totalSize
+// ขาดกลาง → return ตำแหน่งที่หยุด (ใช้เป็น startByte รอบถัดไป)
+// error    → return -1 (เริ่มใหม่ตั้งแต่ต้น)
+static int downloadChunk(const String &url, const String &filename,
+                         int startByte, int &outTotalSize)
 {
-    String ytUrl = *((String *)param);
-    delete (String *)param;
-
-    Serial.printf("[DL] Requesting: %s\n", ytUrl.c_str());
+    LOGI("DL", "Download: %s (from byte %d)", filename.c_str(), startByte);
+    LOG_HEAP();
 
     HTTPClient http;
     WiFiClient client;
-    http.begin(client, cloudServer);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-api-key", apiKey);
+    client.setTimeout(10);
+    http.setReuse(false);
+    http.begin(client, url);
+    http.setTimeout(30000);
 
-    String body = "{\"url\":\"" + ytUrl + "\"}";
-    int code = http.POST(body);
+    // ── ส่ง Range header ถ้า resume ──────────────────────────────────────
+    if (startByte > 0)
+        http.addHeader("Range", "bytes=" + String(startByte) + "-");
 
-    if (code == 200) {
-        DynamicJsonDocument doc(1024);
-        deserializeJson(doc, http.getString());
+    int code = http.GET();
+    LOGI("DL", "HTTP code: %d", code);
 
-        String title     = doc["title"].as<String>();
-        String streamUrl = doc["download_url"].as<String>();
+    // 200 = full, 206 = partial content (resume สำเร็จ)
+    if (code != HTTP_CODE_OK && code != 206) {
+        LOGE("DL", "HTTP error %d", code);
+        http.end();
+        return -1;
+    }
 
-        Serial.printf("[DL] Title: %s\n", title.c_str());
+    int chunkSize = http.getSize();
+    if (outTotalSize <= 0) {
+        // รอบแรก: server ตอบ 200 → chunkSize = ขนาดไฟล์ทั้งหมด
+        outTotalSize = chunkSize;
+    }
+    // รอบ resume: server ตอบ 206 → chunkSize = ส่วนที่เหลือ, outTotalSize ถูก set แล้ว
+    LOGI("DL", "Total: %d | This session: %d", outTotalSize, chunkSize);
 
-        dlStatus.isDownloading = true;
-        strncpy(dlStatus.currentFileName, title.c_str(), 63);
+    // ── เปิดไฟล์ (append ถ้า resume, write ถ้าเริ่มใหม่) ─────────────────
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        LOGE("DL", "sdMutex timeout (open)");
+        http.end();
+        return startByte;
+    }
+    File file = SD.open("/Music/" + filename, (startByte > 0) ? FILE_APPEND : FILE_WRITE);
+    xSemaphoreGive(sdMutex);
 
-        downloadFile(streamUrl, "/Music/" + title + ".mp3");
+    if (!file) {
+        LOGE("DL", "Open file fail");
+        http.end();
+        return -1;
+    }
+
+    WiFiClient *stream = http.getStreamPtr();
+    uint8_t buf[4096];
+
+    int got        = startByte;  // นับจากต้นไฟล์
+    int lastGot    = got;
+    uint32_t lastLog   = millis();
+    uint32_t lastData  = millis();
+    uint32_t startTime = millis();
+
+    LOGI("DL", "Streaming...");
+
+    while (http.connected() && (outTotalSize < 0 || got < outTotalSize))
+    {
+        int avail = stream->available();
+
+        if (avail > 0) {
+            int n = stream->readBytes(buf, min(avail, (int)sizeof(buf)));
+            if (n > 0) {
+                if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+                    file.write(buf, n);
+                    xSemaphoreGive(sdMutex);
+                } else {
+                    LOGW("DL", "sdMutex busy — chunk skipped");
+                }
+                got      += n;
+                lastData  = millis();
+                if (outTotalSize > 0)
+                    dlStatus.percent = (got * 100) / outTotalSize;
+            }
+        } else {
+            if (millis() - lastData > 8000) {
+                LOGE("DL", "Stream timeout");
+                break;
+            }
+        }
+
+        if (got == lastGot) {
+            if (millis() - lastData > 8000) {
+                LOGE("DL", "Download stuck");
+                break;
+            }
+        } else {
+            lastGot = got;
+        }
+
+        if (millis() - startTime > 120000) {
+            LOGE("DL", "Hard timeout");
+            break;
+        }
+
+        if (millis() - lastLog > 1000) {
+            LOGI("DL", "Progress: %d/%d (%d%%)", got, outTotalSize, dlStatus.percent);
+            LOG_HEAP();
+            lastLog = millis();
+        }
+
+        vTaskDelay(2);
+    }
+
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
+        file.close();
+        xSemaphoreGive(sdMutex);
     } else {
-        Serial.printf("[DL] API error: %d\n", code);
+        file.close();
+        LOGW("DL", "sdMutex timeout (close)");
     }
 
     http.end();
-    vTaskDelete(NULL);
+    LOGI("DL", "Session done: %d / %d bytes", got, outTotalSize);
+    return got;
 }
 
-// ─── Init web server ──────────────────────────────────────────────────────
-void downloadEngineInit()
+static void sendAck(const String &filename)
 {
-    server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
-        req->send(200, "text/html", HTML_INDEX);
-    });
+    LOGI("DL", "Send ACK: %s", filename.c_str());
+    HTTPClient http;
+    WiFiClient client;
+    http.begin(client, String(BACKEND_BASE) + "/esp/ack");
+    http.addHeader("Content-Type", "application/json");
+    int code = http.POST("{\"filename\":\"" + filename + "\"}");
+    LOGI("DL", "ACK code: %d", code);
+    http.end();
+}
 
-    server.on("/dl", HTTP_GET, [](AsyncWebServerRequest *req) {
-        if (req->hasParam("url")) {
-            String *url = new String(req->getParam("url")->value());
-            xTaskCreatePinnedToCore(downloadWorkflowTask, "dl_task",
-                                    8192, (void *)url, 1, NULL, 1);
-            req->send(200, "text/plain", "Download started!");
-        } else {
-            req->send(400, "text/plain", "Missing url param");
+void download_client_task(void *param)
+{
+    LOGI("DL", "Poll task started");
+    LOG_HEAP();
+
+    while (1)
+    {
+        if (WiFi.status() == WL_CONNECTED && !dlStatus.isDownloading)
+        {
+            triggerNextJob();
+
+            HTTPClient http;
+            WiFiClient client;
+            client.setTimeout(10);
+            http.setReuse(false);
+
+            String url = String(BACKEND_BASE) + "/esp/status";
+            LOGI("DL", "Poll: %s", url.c_str());
+            http.begin(client, url);
+            http.setTimeout(8000);
+
+            int code = http.GET();
+
+            if (code == HTTP_CODE_OK)
+            {
+                String payload = http.getString();
+                DynamicJsonDocument doc(512);
+
+                if (!deserializeJson(doc, payload) && doc["pending"].as<bool>())
+                {
+                    String fileUrl = doc["url"].as<String>();
+                    String file    = doc["filename"].as<String>();
+                    http.end();
+
+                    dlStatus.isDownloading = true;
+                    dlStatus.percent       = 0;
+                    strncpy(dlStatus.currentFileName, file.c_str(), 63);
+
+                    // ── Resume loop: retry สูงสุด 10 ครั้ง ──────────────
+                    // แต่ละรอบต่อจาก byte ที่ค้างไว้ ไม่เริ่มใหม่จาก 0
+                    bool ok        = false;
+                    int  resumeAt  = 0;
+                    int  totalSize = -1;
+
+                    for (int attempt = 0; attempt < 10 && !ok; attempt++)
+                    {
+                        if (attempt > 0) {
+                            LOGW("DL", "Retry %d — resume from byte %d", attempt, resumeAt);
+                            vTaskDelay(pdMS_TO_TICKS(2000));
+                        }
+
+                        int result = downloadChunk(fileUrl, file, resumeAt, totalSize);
+
+                        if (result < 0) {
+                            // HTTP error → เริ่มใหม่จาก 0 ลบไฟล์เดิม
+                            LOGE("DL", "Fatal error — restart from 0");
+                            resumeAt  = 0;
+                            totalSize = -1;
+                            if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
+                                SD.remove("/Music/" + file);
+                                xSemaphoreGive(sdMutex);
+                            }
+                        } else if (totalSize > 0 && result >= totalSize) {
+                            LOGI("DL", "Complete! %d bytes", result);
+                            ok = true;
+                        } else {
+                            // โหลดได้บางส่วน → resume จากตรงนี้รอบหน้า
+                            resumeAt = result;
+                            LOGW("DL", "Partial %d/%d — will resume", resumeAt, totalSize);
+                        }
+                    }
+
+                    LOGI("DL", "Download result: %d", ok);
+
+                    if (ok) {
+                        if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+                            sdcard_load_songs();
+                            xSemaphoreGive(sdMutex);
+                        }
+                        sendAck(file);
+                    } else {
+                        // ล้มเหลวทุก attempt → ลบไฟล์กึ่งสำเร็จ
+                        LOGE("DL", "All attempts failed — deleting partial file");
+                        if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
+                            SD.remove("/Music/" + file);
+                            xSemaphoreGive(sdMutex);
+                        }
+                    }
+
+                    dlStatus.isDownloading        = false;
+                    dlStatus.percent              = 0;
+                    dlStatus.currentFileName[0]   = '\0';
+                } else {
+                    http.end();
+                }
+            } else {
+                http.end();
+            }
         }
-    });
 
-    server.on("/status", HTTP_GET, [](AsyncWebServerRequest *req) {
-        String json = "{\"downloading\":" + String(dlStatus.isDownloading ? "true" : "false") +
-                      ",\"percent\":" + String(dlStatus.percent) +
-                      ",\"file\":\"" + String(dlStatus.currentFileName) + "\"}";
-        req->send(200, "application/json", json);
-    });
-
-    server.begin();
-    Serial.println("[DL] Web server started on port 80");
+        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+    }
 }
